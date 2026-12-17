@@ -31,7 +31,7 @@ DEFAULT_DEADLINE_PATHS = (
 )
 
 DEADLINE_ENUM_VALUES = {
-    "plugin": ["4.5", "5.0"],
+    "plugin": ["5_2", "5_2_aces", "5_0", "4_5_aces", "4_5_base"],  # fallback until Deadline is refreshed
     "pool": ["none"],
     "group": ["none"],
 }
@@ -321,28 +321,27 @@ def parse_deadline_blender_plugin_values(raw_lines, fallback=("none",)):
 
 
 def get_blender_versions_from_plugin_config():
-    config_path = get_deadline_repository_file("plugins/Blender/Blender.param")
-    if not config_path or not os.path.isfile(config_path):
+    # The custom plugin (custom/plugins/Blender) overrides the stock one and declares
+    # one [Blender_RenderExecutable<suffix>] section per version, e.g. 5_2, 5_2_aces.
+    # The plugin resolves the executable with "Blender_RenderExecutable" + Version.replace(".", "_"),
+    # so the suffix itself is the value to submit.
+    config_path = ""
+    for relative_path in ("custom/plugins/Blender/Blender.param", "plugins/Blender/Blender.param"):
+        candidate = get_deadline_repository_file(relative_path)
+        if candidate and os.path.isfile(candidate):
+            config_path = candidate
+            break
+    if not config_path:
         return []
 
     values = []
-    in_executable_section = False
     with open(config_path, "r", encoding="utf-8", errors="replace") as handle:
         for raw_line in handle:
-            line = raw_line.strip()
-            if line.startswith("[") and line.endswith("]"):
-                in_executable_section = line == "[Blender_RenderExecutable]"
-                continue
-            if not in_executable_section or not line.startswith("Default="):
-                continue
-
-            executables = line.split("=", 1)[1].split(";")
-            for executable in executables:
-                match = re.search(r"(?:blender[ _-]?)?(\d+\.\d+(?:[._-][A-Za-z0-9]+)?)", executable, re.IGNORECASE)
-                if match:
-                    version = match.group(1)
-                    if version not in values:
-                        values.append(version)
+            match = re.match(r"^\[Blender_RenderExecutable([^\]]+)\]$", raw_line.strip())
+            if match:
+                suffix = match.group(1).strip()
+                if suffix and suffix not in values:
+                    values.append(suffix)
     return values
 
 
@@ -516,6 +515,7 @@ class LEODeadlineSubmitOperator(bpy.types.Operator):
 
         scene = context.scene
         try:
+            DEADLINE_ENUM_VALUES["plugin"] = get_deadline_blender_plugin_values()
             DEADLINE_ENUM_VALUES["pool"] = get_deadline_pool_values()
             DEADLINE_ENUM_VALUES["group"] = get_deadline_group_values()
             load_submission_settings(scene)
@@ -639,9 +639,10 @@ class LEODeadlineRefreshListsOperator(bpy.types.Operator):
 
     def execute(self, context):
         try:
+            DEADLINE_ENUM_VALUES["plugin"] = get_deadline_blender_plugin_values()
             DEADLINE_ENUM_VALUES["pool"] = get_deadline_pool_values()
             DEADLINE_ENUM_VALUES["group"] = get_deadline_group_values()
-            self.report({"INFO"}, "Deadline pool and group lists were refreshed.")
+            self.report({"INFO"}, "Deadline plugin, pool and group lists were refreshed.")
             return {"FINISHED"}
         except Exception as exc:  # pragma: no cover - Blender UI error path
             self.report({"ERROR"}, "Could not refresh Deadline data: {0}".format(exc))
