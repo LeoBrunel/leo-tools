@@ -137,6 +137,8 @@ class DisplayPanel(bpy.types.Panel):
                         text="Parent Collection to Empty")
         layout.operator("leo_tools.local_copy_linked_collection",
                         text="Local copy linked collection")
+        layout.operator("leo_tools.make_local_selected",
+                        text="Make local selected (+ data)")
         layout.operator("leo_tools.instance_on_collection",
                 text="Instance Final on Collection")
         layout.separator()
@@ -727,6 +729,186 @@ class local_copy_linked_collection(bpy.types.Operator):
         self.report(
             {'INFO'},
             f"Created {copied_count} local collection copy(ies), {len(object_map)} object copy(ies), repointed {repointed_instances} instance(s)"
+        )
+        return {'FINISHED'}
+
+
+class make_local_selected(bpy.types.Operator):
+    bl_idname = "leo_tools.make_local_selected"
+    bl_label = "Make local selected"
+    bl_description = ("Make the selected objects / Outliner-selected collections (with their content) "
+                      "and their object data (mesh, curve, ...) local in place. Clears library overrides")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @staticmethod
+    def _is_linked(id_data):
+        return id_data is not None and id_data.library is not None
+
+    @staticmethod
+    def _is_override(id_data):
+        return id_data is not None and getattr(id_data, 'override_library', None) is not None \
+            and id_data.library is None
+
+    def _make_id_local(self, id_data):
+        """Make an ID local in place. Returns the local ID (may differ if Blender had to copy it)."""
+        if id_data is None:
+            return None
+        if self._is_linked(id_data):
+            result = id_data.make_local()
+            return result if result is not None else id_data
+        if self._is_override(id_data):
+            try:
+                result = id_data.make_local(clear_liboverride=True)
+            except TypeError:
+                result = id_data.make_local()
+            return result if result is not None else id_data
+        return id_data
+
+    def _parent_map(self):
+        parent_map = {}
+        for parent in bpy.data.collections:
+            for child in parent.children:
+                parent_map.setdefault(child.as_pointer(), []).append(parent)
+        return parent_map
+
+    def _linked_collection_chain(self, collection, parent_map, chain, visited):
+        """Gather linked ancestors (top-down order) so they can be made local before their children."""
+        key = collection.as_pointer()
+        if key in visited or not self._is_linked(collection):
+            return
+        visited.add(key)
+        for parent in parent_map.get(key, []):
+            self._linked_collection_chain(parent, parent_map, chain, visited)
+        chain.append(collection)
+
+    def _is_non_local(self, id_data):
+        return self._is_linked(id_data) or self._is_override(id_data)
+
+    def _outliner_selected_collections(self, context):
+        """Collections selected in any Outliner (the 3D view context does not expose them)."""
+        ids = list(getattr(context, 'selected_ids', None) or [])
+        if not ids and hasattr(context, 'temp_override'):
+            for window in context.window_manager.windows:
+                for area in window.screen.areas:
+                    if area.type != 'OUTLINER':
+                        continue
+                    region = next(
+                        (r for r in area.regions if r.type == 'WINDOW'), None)
+                    try:
+                        with context.temp_override(window=window, area=area, region=region):
+                            ids.extend(bpy.context.selected_ids or [])
+                    except (RuntimeError, TypeError, AttributeError):
+                        pass
+        return [i for i in ids if isinstance(i, bpy.types.Collection)]
+
+    def _localize_collection_tree(self, collection, objects_out, visited, counter):
+        """Make a collection, its child collections and gather their objects."""
+        key = collection.as_pointer()
+        if key in visited:
+            return
+        visited.add(key)
+
+        if self._is_non_local(collection):
+            collection = self._make_id_local(collection)
+            if not self._is_non_local(collection):
+                counter[0] += 1
+
+        for obj in collection.objects:
+            objects_out.append(obj)
+        for child in list(collection.children):
+            self._localize_collection_tree(
+                child, objects_out, visited, counter)
+
+    def execute(self, context):
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+        selected = list(context.selected_objects)
+
+        # Collections to make local: Outliner selection + linked collections
+        # instanced by selected empties.
+        target_collections = self._outliner_selected_collections(context)
+        for obj in selected:
+            if obj.instance_type == 'COLLECTION' and self._is_non_local(obj.instance_collection):
+                target_collections.append(obj.instance_collection)
+        if not target_collections and not selected:
+            active_lc = context.view_layer.active_layer_collection
+            if active_lc and self._is_non_local(active_lc.collection):
+                target_collections.append(active_lc.collection)
+
+        if not selected and not target_collections:
+            self.report({'ERROR'}, "Nothing selected (objects or collections)")
+            return {'CANCELLED'}
+
+        # A linked ID only used by linked collections cannot become local:
+        # make the linked parent collections local first (top-down).
+        parent_map = self._parent_map()
+        chain, visited = [], set()
+        for obj in selected:
+            if self._is_linked(obj):
+                for coll in obj.users_collection:
+                    self._linked_collection_chain(coll, parent_map, chain, visited)
+        for coll in target_collections:
+            for parent in parent_map.get(coll.as_pointer(), []):
+                self._linked_collection_chain(parent, parent_map, chain, visited)
+
+        counter = [0]
+        for coll in chain:
+            if self._is_linked(coll):
+                self._make_id_local(coll)
+                if not self._is_linked(coll):
+                    counter[0] += 1
+
+        # Selected collections: the collection itself, its children and all their objects.
+        collection_objects = []
+        tree_visited = set()
+        for coll in target_collections:
+            self._localize_collection_tree(
+                coll, collection_objects, tree_visited, counter)
+        collections_done = counter[0]
+
+        objects_to_process = []
+        seen = set()
+        for obj in selected + collection_objects:
+            if obj.as_pointer() in seen:
+                continue
+            seen.add(obj.as_pointer())
+            objects_to_process.append(obj)
+
+        objects_done = 0
+        data_done = 0
+        local_objects = []
+        for obj in objects_to_process:
+            was_linked = self._is_linked(obj) or self._is_override(obj)
+            local_obj = self._make_id_local(obj)
+            if was_linked and not (self._is_linked(local_obj) or self._is_override(local_obj)):
+                objects_done += 1
+            local_objects.append(local_obj)
+
+            data = local_obj.data
+            if data is not None and (self._is_linked(data) or self._is_override(data)):
+                local_data = self._make_id_local(data)
+                if local_data is not data:
+                    local_obj.data = local_data
+                if not (self._is_linked(local_obj.data) or self._is_override(local_obj.data)):
+                    data_done += 1
+
+        # Keep the original selection (selected objects come first in the list).
+        for obj in local_objects[:len(selected)]:
+            try:
+                obj.select_set(True)
+            except RuntimeError:
+                pass
+        if local_objects and context.view_layer.objects.active in selected:
+            idx = selected.index(context.view_layer.objects.active)
+            try:
+                context.view_layer.objects.active = local_objects[idx]
+            except RuntimeError:
+                pass
+
+        self.report(
+            {'INFO'},
+            f"Made local: {objects_done} object(s), {data_done} object data, {collections_done} collection(s)"
         )
         return {'FINISHED'}
 
@@ -1999,6 +2181,8 @@ def register():
         bpy.utils.register_class(create_udim_paint_mask)
     if not hasattr(bpy.types, 'LEO_TOOLS_OT_local_copy_linked_collection'):
         bpy.utils.register_class(local_copy_linked_collection)
+    if not hasattr(bpy.types, 'LEO_TOOLS_OT_make_local_selected'):
+        bpy.utils.register_class(make_local_selected)
     if not hasattr(bpy.types, 'LEO_TOOLS_OT_remove_materials'):
         bpy.utils.register_class(remove_materials)
     if not hasattr(bpy.types, 'LEO_TOOLS_OT_init_settings'):
@@ -2096,6 +2280,8 @@ def unregister():
         bpy.utils.unregister_class(create_udim_paint_mask)
     if hasattr(bpy.types, 'LEO_TOOLS_OT_local_copy_linked_collection'):
         bpy.utils.unregister_class(local_copy_linked_collection)
+    if hasattr(bpy.types, 'LEO_TOOLS_OT_make_local_selected'):
+        bpy.utils.unregister_class(make_local_selected)
     if hasattr(bpy.types, 'LEO_TOOLS_OT_remove_materials'):
         bpy.utils.unregister_class(remove_materials)
     if hasattr(bpy.types, 'LEO_TOOLS_OT_init_settings'):
