@@ -22,6 +22,8 @@ class RiggingPanel(bpy.types.Panel):
                         text="Mirror rig drivers")
         layout.operator("leo_tools.copy_bone_driver",
                 text="Copy driver to selected bones")
+        layout.operator("leo_tools.copy_object_drivers",
+                        text="Copy drivers to selected objects")
         layout.separator()
         layout.label(text="Shape Keys")
         layout.operator("mesh.create_corrective_shapekey",
@@ -46,6 +48,8 @@ class RiggingPanel(bpy.types.Panel):
                         text="Duplicate + mirror (world origin)")
         layout.operator("leo_tools.mirror_vertex_weights",
                         text="Mirror vertex weights")
+        layout.operator("leo_tools.make_custom_props_overridable",
+                        text="Make custom props overridable")
         layout.separator()
         layout.label(text="Bone Constraints")
         layout.operator("leo_tools.add_copy_transforms_constraint",
@@ -220,6 +224,58 @@ class mirror_vertex_weights(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def _make_props_overridable(owner):
+    """Flag every custom property on owner (an ID or a struct such as a pose
+    bone) as library overridable. Returns the number of properties flagged."""
+    count = 0
+    for key in owner.keys():
+        # '_RNA_UI' and similar internal keys aren't user properties.
+        if key.startswith('_'):
+            continue
+        path = f'["{bpy.utils.escape_identifier(key)}"]'
+        try:
+            owner.property_overridable_library_set(path, True)
+            count += 1
+        except (TypeError, ValueError, AttributeError):
+            pass
+    return count
+
+
+class make_custom_props_overridable(bpy.types.Operator):
+    bl_idname = "leo_tools.make_custom_props_overridable"
+    bl_label = "Make Custom Properties Overridable"
+    bl_description = ("Make every custom property on the selected objects library overridable: "
+                       "object, object data, and for armatures every pose bone and bone")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return bool(context.selected_objects or context.active_object)
+
+    def execute(self, context):
+        objects = set(context.selected_objects)
+        if context.active_object:
+            objects.add(context.active_object)
+
+        count = 0
+        for obj in objects:
+            count += _make_props_overridable(obj)
+            data = obj.data
+            if data is not None:
+                count += _make_props_overridable(data)
+            if obj.type == 'ARMATURE':
+                if obj.pose:
+                    for pbone in obj.pose.bones:
+                        count += _make_props_overridable(pbone)
+                for bone in data.bones:
+                    count += _make_props_overridable(bone)
+
+        self.report(
+            {'INFO'}, f"Made {count} custom propert{'y' if count == 1 else 'ies'} "
+            f"library overridable on {len(objects)} object(s)")
+        return {'FINISHED'}
+
+
 class mirror_rig_drivers(bpy.types.Operator):
     bl_idname = "leo_tools.mirror_rig_drivers"
     bl_label = "Mirror the rig drivers"
@@ -310,6 +366,157 @@ class copy_bone_driver(bpy.types.Operator):
             copied_count += 1
 
         self.report({'INFO'}, f"Copied driver to {copied_count} bone(s)")
+        return {'FINISHED'}
+
+
+def copy_driver_fcurve(src_fcurve, dst_fcurve, id_remap):
+    """Copy a full driver (variables, expression, curve keys and modifiers) from
+    src_fcurve onto dst_fcurve. id_remap maps source IDs to replacement IDs, so
+    variables pointing at the source object end up pointing at the target."""
+    src_driver, dst_driver = src_fcurve.driver, dst_fcurve.driver
+
+    while dst_driver.variables:
+        dst_driver.variables.remove(dst_driver.variables[0])
+
+    for var in src_driver.variables:
+        new_var = dst_driver.variables.new()
+        new_var.name = var.name
+        new_var.type = var.type
+        for i, target in enumerate(var.targets):
+            new_target = new_var.targets[i]
+            # id_type is only editable on Single Property variables, and must
+            # be set before id or assigning a non-Object ID fails.
+            if var.type == 'SINGLE_PROP':
+                new_target.id_type = target.id_type
+            new_target.id = id_remap.get(target.id, target.id)
+            new_target.data_path = target.data_path
+            new_target.bone_target = target.bone_target
+            new_target.transform_type = target.transform_type
+            new_target.transform_space = target.transform_space
+            new_target.rotation_mode = target.rotation_mode
+
+    dst_driver.type = src_driver.type
+    dst_driver.expression = src_driver.expression
+    dst_driver.use_self = src_driver.use_self
+
+    # Driver curve shape: keyframes and modifiers (driver_add adds a default
+    # Generator modifier, which must go if the source doesn't have it).
+    while dst_fcurve.keyframe_points:
+        dst_fcurve.keyframe_points.remove(dst_fcurve.keyframe_points[0])
+    for key in src_fcurve.keyframe_points:
+        new_key = dst_fcurve.keyframe_points.insert(key.co[0], key.co[1])
+        new_key.interpolation = key.interpolation
+        new_key.handle_left_type = key.handle_left_type
+        new_key.handle_right_type = key.handle_right_type
+        new_key.handle_left = key.handle_left
+        new_key.handle_right = key.handle_right
+    dst_fcurve.extrapolation = src_fcurve.extrapolation
+
+    while dst_fcurve.modifiers:
+        dst_fcurve.modifiers.remove(dst_fcurve.modifiers[0])
+    for mod in src_fcurve.modifiers:
+        new_mod = dst_fcurve.modifiers.new(mod.type)
+        for prop in mod.bl_rna.properties:
+            if prop.is_readonly or prop.identifier in ('rna_type', 'type'):
+                continue
+            try:
+                setattr(new_mod, prop.identifier, getattr(mod, prop.identifier))
+            except (AttributeError, TypeError, ValueError):
+                pass
+        if mod.type == 'GENERATOR':
+            new_mod.coefficients = mod.coefficients[:]
+
+
+def copy_id_drivers(src_id, dst_id, id_remap):
+    """Copy every driver of src_id onto dst_id. Drivers whose data path doesn't
+    exist on dst_id are skipped. Returns (copied, skipped)."""
+    if not src_id.animation_data or not src_id.animation_data.drivers:
+        return 0, 0
+    copied = skipped = 0
+    for src_fcurve in src_id.animation_data.drivers:
+        path, index = src_fcurve.data_path, src_fcurve.array_index
+        try:
+            dst_id.driver_remove(path, index)
+        except (TypeError, ValueError):
+            try:
+                dst_id.driver_remove(path)
+            except (TypeError, ValueError):
+                pass
+        try:
+            try:
+                dst_fcurve = dst_id.driver_add(path, index)
+            except TypeError:
+                dst_fcurve = dst_id.driver_add(path)
+        except (TypeError, ValueError):
+            skipped += 1
+            continue
+        copy_driver_fcurve(src_fcurve, dst_fcurve, id_remap)
+        copied += 1
+    return copied, skipped
+
+
+class copy_object_drivers(bpy.types.Operator):
+    bl_idname = "leo_tools.copy_object_drivers"
+    bl_label = "Copy Drivers to Selected Objects"
+    bl_description = ("Copy every driver from the active object to the other selected objects "
+                       "(object, object data and shape key drivers). Variables pointing at "
+                       "the source object/data are remapped to the target's")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    include_data: bpy.props.BoolProperty(
+        name="Object Data", default=True,
+        description="Also copy drivers on the object data (mesh, armature, ...)")
+    include_shape_keys: bpy.props.BoolProperty(
+        name="Shape Keys", default=True,
+        description="Also copy shape key drivers (matched by shape key name)")
+    remap_self: bpy.props.BoolProperty(
+        name="Remap Self References", default=True,
+        description="Variables targeting the source object/data target the destination's instead")
+
+    @classmethod
+    def poll(cls, context):
+        return (context.active_object and context.selected_objects
+                and len(context.selected_objects) > 1)
+
+    def execute(self, context):
+        source = context.active_object
+        targets = [obj for obj in context.selected_objects if obj != source]
+
+        total_copied = total_skipped = 0
+        for target in targets:
+            id_remap = {}
+            if self.remap_self:
+                id_remap[source] = target
+                if source.data and target.data:
+                    id_remap[source.data] = target.data
+                src_keys = getattr(source.data, 'shape_keys', None)
+                dst_keys = getattr(target.data, 'shape_keys', None)
+                if src_keys and dst_keys:
+                    id_remap[src_keys] = dst_keys
+
+            pairs = [(source, target)]
+            if self.include_data and source.data and target.data \
+                    and type(source.data) is type(target.data):
+                pairs.append((source.data, target.data))
+            if self.include_shape_keys:
+                src_keys = getattr(source.data, 'shape_keys', None)
+                dst_keys = getattr(target.data, 'shape_keys', None)
+                if src_keys and dst_keys:
+                    pairs.append((src_keys, dst_keys))
+
+            for src_id, dst_id in pairs:
+                copied, skipped = copy_id_drivers(src_id, dst_id, id_remap)
+                total_copied += copied
+                total_skipped += skipped
+
+        if total_copied == 0 and total_skipped == 0:
+            self.report({'WARNING'}, f"'{source.name}' has no drivers to copy")
+            return {'CANCELLED'}
+
+        message = f"Copied {total_copied} driver(s) to {len(targets)} object(s)"
+        if total_skipped:
+            message += f", skipped {total_skipped} (property missing on target)"
+        self.report({'WARNING'} if total_skipped else {'INFO'}, message)
         return {'FINISHED'}
 
 
@@ -1316,12 +1523,16 @@ def register():
         bpy.utils.register_class(duplicate_mirror_object)
     if not hasattr(bpy.types, 'LEO_TOOLS_OT_mirror_vertex_weights'):
         bpy.utils.register_class(mirror_vertex_weights)
+    if not hasattr(bpy.types, 'LEO_TOOLS_OT_make_custom_props_overridable'):
+        bpy.utils.register_class(make_custom_props_overridable)
     if not hasattr(bpy.types, 'LEO_TOOLS_OT_organize_bones'):
         bpy.utils.register_class(organize_bones)
     if not hasattr(bpy.types, 'LEO_TOOLS_OT_mirror_rig_drivers'):
         bpy.utils.register_class(mirror_rig_drivers)
     if not hasattr(bpy.types, 'LEO_TOOLS_OT_copy_bone_driver'):
         bpy.utils.register_class(copy_bone_driver)
+    if not hasattr(bpy.types, 'LEO_TOOLS_OT_copy_object_drivers'):
+        bpy.utils.register_class(copy_object_drivers)
     if not hasattr(bpy.types, 'LEO_TOOLS_OT_add_copy_transforms_constraint'):
         bpy.utils.register_class(add_copy_transforms_constraint)
     if not hasattr(bpy.types, 'LEO_TOOLS_OT_add_child_of_constraint'):
@@ -1375,6 +1586,8 @@ def unregister():
         bpy.utils.unregister_class(add_copy_transforms_constraint)
     if hasattr(bpy.types, 'LEO_TOOLS_OT_copy_bone_driver'):
         bpy.utils.unregister_class(copy_bone_driver)
+    if hasattr(bpy.types, 'LEO_TOOLS_OT_copy_object_drivers'):
+        bpy.utils.unregister_class(copy_object_drivers)
     if hasattr(bpy.types, 'LEO_TOOLS_OT_mirror_rig_drivers'):
         bpy.utils.unregister_class(mirror_rig_drivers)
     if hasattr(bpy.types, 'LEO_TOOLS_OT_create_cage_deform_joints'):
@@ -1383,6 +1596,8 @@ def unregister():
         bpy.utils.unregister_class(duplicate_mirror_object)
     if hasattr(bpy.types, 'LEO_TOOLS_OT_mirror_vertex_weights'):
         bpy.utils.unregister_class(mirror_vertex_weights)
+    if hasattr(bpy.types, 'LEO_TOOLS_OT_make_custom_props_overridable'):
+        bpy.utils.unregister_class(make_custom_props_overridable)
     if hasattr(bpy.types, 'LEO_TOOLS_OT_organize_bones'):
         bpy.utils.unregister_class(organize_bones)
 
